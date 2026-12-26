@@ -19,102 +19,60 @@ class Program
             return await RunRestoreAsync(args[1], connStr);
         }
 
-        var csvPath = args[0];
-        var updateTime = ParseUpdateTime(args);
-        if (updateTime is null)
-        {
-            Console.Error.WriteLine("Error: --update-time is required. Format: \"2026-06-03 18:00:00\" (UTC).");
-            return 1;
-        }
-
-        return await RunSyncAsync(csvPath, updateTime.Value, connStr, HasFlag(args, "--allow-warnings"));
+        return await RunSyncAsync(args[0], connStr);
     }
 
-    static async Task<int> RunSyncAsync(
-        string csvPath,
-        DateTime updateTime,
-        string connStr,
-        bool allowWarnings)
+    static async Task<int> RunSyncAsync(string packFolder, string connStr)
     {
-        List<CsvTrackEntry> csvEntries;
-        try { csvEntries = CsvParser.Parse(csvPath); }
+        List<PackTrack> pack;
+        try { pack = PackReader.Read(packFolder); }
         catch (Exception ex) { Console.Error.WriteLine($"Error: {ex.Message}"); return 1; }
 
         var db = new DbClient(connStr);
         List<DbTrack> dbTracks;
-        try { dbTracks = await db.LoadTracksAsync(); }
-        catch (Exception ex) { Console.Error.WriteLine($"Error connecting to DB: {ex.Message}"); return 1; }
+        int nextCourseId;
+        try { (dbTracks, nextCourseId) = await db.LoadAsync(); }
+        catch (Exception ex) { Console.Error.WriteLine($"Error reading the database: {ex.Message}"); return 1; }
 
         DiffResult diff;
-        try { diff = DiffEngine.Compute(csvEntries, dbTracks); }
+        try { diff = DiffEngine.Compute(pack, dbTracks, nextCourseId, AskIfRename); }
         catch (Exception ex) { Console.Error.WriteLine($"Diff error: {ex.Message}"); return 1; }
 
+        if (diff.Updates.Count == 0 && diff.NewTracks.Count == 0)
+        {
+            Console.WriteLine($"Already up to date with this pack ({pack.Count} tracks).");
+            return 0;
+        }
+
         // Prompt for new track details before showing the diff
-        var newTrackDetails = new List<NewTrackDetails>();
+        var newTracks = new List<NewTrack>();
         foreach (var t in diff.NewTracks)
         {
             Console.WriteLine();
-            Console.WriteLine($"New track: {t.Name} ({t.CourseId})");
-            var category       = PromptCategory(t.Name);
-            var laps           = PromptShort("  Laps", (short)3);
-            var supportsGlitch = PromptBool("  SupportsGlitch", false);
-            newTrackDetails.Add(new NewTrackDetails(t.Name, t.CourseId, t.SortOrder, category, laps, supportsGlitch));
+            Console.WriteLine($"New track: {t.Track.Name} ({t.Track.Category})");
+            newTracks.Add(t with
+            {
+                Laps = PromptShort("  Laps", t.Laps),
+                SupportsGlitch = PromptBool("  SupportsGlitch", t.SupportsGlitch)
+            });
         }
 
-        var mappings        = DiffEngine.GetDistinctCourseMappings(diff);
-        var raceResultCount = await db.CountRaceResultsAffectedAsync(mappings, updateTime);
-
-        PrintDiff(diff, raceResultCount, updateTime);
-
-        foreach (var w in diff.Warnings)
-            Console.WriteLine($"\n{w}");
-
-        // A warning here means several tracks share an old CourseId but map to different new
-        // ones, so applying the diff would move race history onto the wrong track. That is worth
-        // stopping for, rather than printing above a prompt and hoping it gets read.
-        if (diff.Warnings.Count > 0 && !allowWarnings)
-        {
-            Console.WriteLine(
-                "Refusing to continue: the diff reported the warnings above. Check each one, "
-                + "then re-run with --allow-warnings if the mapping really is intended.");
-            return 1;
-        }
-
-        if (mappings.Count > 0 && raceResultCount == 0)
-            Console.WriteLine(
-                "\nWARNING: 0 RaceResults rows would be updated — verify that --update-time is correct and not set to a future date.");
+        PrintDiff(diff);
 
         if (!Confirm("\nApply these changes?")) return 0;
-
-        // Build backup from pre-change DB state
-        var affectedIds = new HashSet<int>(
-            diff.CourseIdChanges.Select(c => c.TrackId)
-                .Concat(diff.SortOrderChanges.Select(c => c.TrackId))
-                .Concat(diff.HiddenTracks.Select(t => t.TrackId))
-                .Concat(diff.ReactivatedTracks.Select(t => t.TrackId)));
-
-        var backup = new BackupData(
-            Timestamp: DateTime.UtcNow,
-            UpdateCutoff: updateTime,
-            Tracks: dbTracks
-                .Where(t => affectedIds.Contains(t.Id))
-                .Select(t => new BackupTrack(t.Id, t.Name, t.CourseId, t.SortOrder, t.IsHidden))
-                .ToList(),
-            RaceResultCourseMappings: mappings
-                .Select(m => new CourseIdMapping(m.OldCourseId, m.NewCourseId))
-                .ToList());
 
         string backupPath;
         try
         {
-            backupPath = BackupWriter.Write(backup, Path.GetDirectoryName(Path.GetFullPath(csvPath))!);
+            backupPath = BackupWriter.Write(
+                new BackupData(DateTime.UtcNow, [.. diff.Updates.Select(u => u.Before)]), Directory.GetCurrentDirectory());
             Console.WriteLine($"\nBackup written: {backupPath}");
         }
         catch (Exception ex) { Console.Error.WriteLine($"Error writing backup: {ex.Message}"); return 1; }
 
         try
         {
-            await db.ApplyDiffAsync(diff, newTrackDetails, updateTime);
+            await db.SaveAsync([.. diff.Updates.Select(u => u.After)], newTracks);
             Console.WriteLine("Done. Changes applied successfully.");
             return 0;
         }
@@ -134,23 +92,31 @@ class Program
         try { backup = BackupWriter.Read(backupPath); }
         catch (Exception ex) { Console.Error.WriteLine($"Error reading backup: {ex.Message}"); return 1; }
 
+        // Races saved since the sync are on the current CourseIds, so putting old ones back would orphan them.
+        var db = new DbClient(connStr);
+        List<DbTrack> tracks;
+        try
+        {
+            var courseIds = (await db.LoadAsync()).Tracks.ToDictionary(t => t.Id, t => t.CourseId);
+            tracks = [.. backup.Tracks.Where(t => courseIds.ContainsKey(t.Id)).Select(t => t with { CourseId = courseIds[t.Id] })];
+        }
+        catch (Exception ex) { Console.Error.WriteLine($"Error reading the database: {ex.Message}"); return 1; }
+
         Console.WriteLine($"\n=== Restore from backup ===");
         Console.WriteLine($"Original sync:           {backup.Timestamp:u}");
-        Console.WriteLine($"Update cutoff:           {backup.UpdateCutoff:u}");
-        Console.WriteLine($"Tracks to restore:       {backup.Tracks.Count}");
-        Console.WriteLine($"RaceResult mappings:     {backup.RaceResultCourseMappings.Count}");
+        Console.WriteLine($"Tracks to restore:       {tracks.Count}");
         Console.WriteLine();
-        foreach (var t in backup.Tracks)
-            Console.WriteLine($"  Restore: {t.Name,-40} CourseId={t.CourseId} SortOrder={t.SortOrder} IsHidden={t.IsHidden}");
+        foreach (var t in tracks)
+            Console.WriteLine($"  Restore: {t.Name,-40} ReportId={t.ReportId} SortOrder={t.SortOrder} IsHidden={t.IsHidden}");
 
-        Console.WriteLine("\nWARNING: New tracks inserted during the original sync are NOT removed — review and delete them manually if needed.");
+        Console.WriteLine("\nCourseIds are left as they are now, so no races are lost.");
+        Console.WriteLine("WARNING: tracks added by the original sync stay in the database. Hide them if needed; deleting a track also deletes its ghosts.");
 
         if (!Confirm("\nApply restore?")) return 0;
 
-        var db = new DbClient(connStr);
         try
         {
-            await db.ApplyRestoreAsync(backup);
+            await db.SaveAsync(tracks, []);
             Console.WriteLine("Restore applied successfully.");
             return 0;
         }
@@ -161,44 +127,51 @@ class Program
         }
     }
 
-    static void PrintDiff(DiffResult diff, int raceResultCount, DateTime updateTime)
+    static void PrintDiff(DiffResult diff)
     {
-        Console.WriteLine("\n=== Track Sync Diff ===\n");
+        Console.WriteLine("\n=== Track Sync Diff ===");
 
-        Console.WriteLine($"CourseId changes ({diff.CourseIdChanges.Count}):");
-        foreach (var c in diff.CourseIdChanges)
-            Console.WriteLine($"  {c.Name,-42} {c.OldCourseId,5} → {c.NewCourseId}");
+        PrintSection("New tracks", diff.NewTracks.Select(t => $"{t.Track.Name,-42} {t.Track.FileName} (CourseId {t.CourseId})"));
+        PrintSection("Hidden", diff.Updates.Where(u => !u.Before.IsHidden && u.After.IsHidden).Select(u => u.Before.Name));
+        PrintSection("Re-activated", diff.Updates.Where(u => u.Before.IsHidden && !u.After.IsHidden).Select(u => u.After.Name));
+        PrintSection("Get their own CourseId, leaving old races with the track they shared it with",
+            diff.Updates.Where(u => u.Before.CourseId != u.After.CourseId)
+                .Select(u => $"{u.After.Name,-42} {u.Before.CourseId,5} → {u.After.CourseId}"));
+        PrintSection("Renamed", diff.Updates.Where(u => u.Before.Name != u.After.Name)
+            .Select(u => $"{u.Before.Name,-42} → {u.After.Name}"));
+        PrintSection("Category changes", diff.Updates.Where(u => u.Before.Category != u.After.Category)
+            .Select(u => $"{u.After.Name,-42} {u.Before.Category} → {u.After.Category}"));
+        PrintSection("Filename id changes", diff.Updates.Where(u => !u.After.IsHidden && u.Before.ReportId != u.After.ReportId)
+            .Select(u => $"{u.After.Name,-42} {u.Before.ReportId?.ToString() ?? "none",10} → {u.After.ReportId}"));
 
-        Console.WriteLine($"\nSortOrder changes ({diff.SortOrderChanges.Count}):");
-        foreach (var c in diff.SortOrderChanges)
-            Console.WriteLine($"  {c.Name,-42} {c.OldSortOrder,5} → {c.NewSortOrder}");
-
-        Console.WriteLine($"\nNew tracks ({diff.NewTracks.Count}):");
-        foreach (var t in diff.NewTracks)
-            Console.WriteLine($"  {t.Name,-42} ({t.CourseId})");
-
-        Console.WriteLine($"\nHidden ({diff.HiddenTracks.Count}):");
-        foreach (var t in diff.HiddenTracks)
-            Console.WriteLine($"  {t.Name}");
-
-        Console.WriteLine($"\nRe-activated ({diff.ReactivatedTracks.Count}):");
-        foreach (var t in diff.ReactivatedTracks)
-            Console.WriteLine($"  {t.Name}");
-
-        Console.WriteLine($"\nRaceResults rows affected: ~{raceResultCount:N0}  (RaceTimestamp < {updateTime:yyyy-MM-dd HH:mm:ss} UTC)");
+        // One added track moves every track after it, so listing these would bury the rest.
+        Console.WriteLine($"\nMoved to another position in the list: {diff.Updates.Count(u => u.Before.SortOrder != u.After.SortOrder)}");
     }
 
-    static string PromptCategory(string trackName)
+    static void PrintSection(string title, IEnumerable<string> lines)
     {
-        var suggestion = CategoryInferrer.Infer(trackName);
-        var display    = char.ToUpper(suggestion[0]) + suggestion[1..];
-        Console.Write($"  Category [{display}]: ");
-        var input = Console.ReadLine()?.Trim();
-        if (string.IsNullOrEmpty(input)) return suggestion;
-        if (input.Equals("retro",  StringComparison.OrdinalIgnoreCase)) return "retro";
-        if (input.Equals("custom", StringComparison.OrdinalIgnoreCase)) return "custom";
-        Console.WriteLine($"  Invalid value, using {suggestion}.");
-        return suggestion;
+        var list = lines.ToList();
+        Console.WriteLine($"\n{title} ({list.Count}):");
+        foreach (var line in list)
+            Console.WriteLine($"  {line}");
+    }
+
+    static bool AskIfRename(DbTrack gone, PackTrack track)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"{track.FileName} was \"{gone.Name}\" and is now \"{track.Name}\".");
+        Console.WriteLine("  yes: the same track with a new name. It keeps its races and ghosts.");
+        Console.WriteLine($"  no:  a different track that took over the file. It starts empty, and \"{gone.Name}\" is hidden.");
+        while (true)
+        {
+            Console.Write("  Same track? (yes/no): ");
+            switch (Console.ReadLine()?.Trim().ToLower())
+            {
+                case "yes" or "y": return true;
+                case "no" or "n": return false;
+                case null: throw new InvalidOperationException("no answer given.");
+            }
+        }
     }
 
     static short PromptShort(string label, short defaultVal)
@@ -221,8 +194,6 @@ class Program
         return Console.ReadLine()?.Trim().ToLower() == "yes";
     }
 
-    static bool HasFlag(string[] args, string flag) => Array.IndexOf(args, flag) >= 0;
-
     static string? GetConnectionString(string[] args)
     {
         for (int i = 0; i < args.Length - 1; i++)
@@ -230,24 +201,13 @@ class Program
         return Environment.GetEnvironmentVariable("CONNECTION_STRING");
     }
 
-    static DateTime? ParseUpdateTime(string[] args)
-    {
-        for (int i = 0; i < args.Length - 1; i++)
-            if (args[i] == "--update-time")
-                return DateTime.TryParse(args[i + 1], out var dt)
-                    ? DateTime.SpecifyKind(dt, DateTimeKind.Utc)
-                    : null;
-        return null;
-    }
-
     static void PrintUsage()
     {
         Console.WriteLine("Usage:");
-        Console.WriteLine("  Sync:    dotnet run --project Tools/TrackSync -- <csv-path> --update-time \"YYYY-MM-DD HH:MM:SS\" [--connection <conn-str>]");
+        Console.WriteLine("  Sync:    dotnet run --project Tools/TrackSync -- <pack-folder> [--connection <conn-str>]");
         Console.WriteLine("  Restore: dotnet run --project Tools/TrackSync -- --restore <backup-path> [--connection <conn-str>]");
         Console.WriteLine();
+        Console.WriteLine("<pack-folder> is the RetroRewind6 folder, or any folder with ConfigRT.pul and ConfigCT.pul.");
         Console.WriteLine("CONNECTION_STRING env var is used when --connection is not provided.");
-        Console.WriteLine("--allow-warnings proceeds past inconsistent CourseId mappings, which");
-        Console.WriteLine("otherwise stop the sync because they move race history to a wrong track.");
     }
 }

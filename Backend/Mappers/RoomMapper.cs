@@ -12,10 +12,10 @@ namespace RetroRewindWebsite.Mappers;
 public static class RoomMapper
 {
     /// <summary>
-    /// Maps a raw RWFC API <see cref="Group"/> to <see cref="RoomDto"/>, resolving the current
-    /// course ID to a display name via <paramref name="trackNames"/>.
+    /// Maps a raw RWFC API <see cref="Group"/> to <see cref="RoomDto"/>, resolving the reported
+    /// course to a course ID and display name via <paramref name="tracks"/>, keyed by reported value.
     /// </summary>
-    public static RoomDto ToDto(Group group, Dictionary<short, string> trackNames)
+    public static RoomDto ToDto(Group group, Dictionary<long, (short CourseId, string Name)> tracks)
     {
         var players = group.Players.Select(kvp => ToPlayerDto(kvp.Value, kvp.Key)).ToList();
 
@@ -24,9 +24,11 @@ public static class RoomMapper
             ? (int)Math.Round(playersWithVR.Average(p => p.VR!.Value))
             : null;
 
-        string? trackName = null;
-        if (group.Race != null)
-            trackNames.TryGetValue((short)group.Race.Course, out trackName);
+        // An unknown ReportId becomes -1: casting it would wrap onto another track's course ID.
+        var reported = group.Race?.Course ?? -1;
+        var courseId = tracks.TryGetValue(reported, out var track) ? track.CourseId
+            : reported is >= 0 and <= short.MaxValue ? (short)reported
+            : (short)-1;
 
         return new RoomDto(
             Id: group.Id,
@@ -37,7 +39,7 @@ public static class RoomMapper
             Players: players,
             AverageVR: averageVR,
             Race: group.Race != null
-                ? new RaceDto(group.Race.Num, group.Race.Course, group.Race.Cc, trackName)
+                ? new RaceDto(group.Race.Num, courseId, group.Race.Cc, track.Name)
                 : null,
             Suspend: group.Suspend
         );

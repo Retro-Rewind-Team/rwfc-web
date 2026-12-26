@@ -1,5 +1,6 @@
 using RetroRewindWebsite.Models.Entities.RaceResult;
 using RetroRewindWebsite.Repositories.RaceResult;
+using RetroRewindWebsite.Repositories.TimeTrial;
 using RetroRewindWebsite.Services.Domain;
 using RetroRewindWebsite.Services.External;
 
@@ -26,6 +27,7 @@ public class RaceResultService : IRaceResultService
         using var scope = _serviceScopeFactory.CreateScope();
         var apiClient = scope.ServiceProvider.GetRequiredService<IRetroWFCApiClient>();
         var raceResultRepository = scope.ServiceProvider.GetRequiredService<IRaceResultRepository>();
+        var trackRepository = scope.ServiceProvider.GetRequiredService<ITrackRepository>();
         var roomTracker = scope.ServiceProvider.GetRequiredService<RecentRoomTracker>();
 
         try
@@ -42,6 +44,10 @@ public class RaceResultService : IRaceResultService
                 return;
             }
 
+            var courseIdsByReportId = (await trackRepository.GetAllTracksAsync())
+                .Where(t => t.ReportId != null)
+                .ToDictionary(t => t.ReportId!.Value, t => t.CourseId);
+
             var totalNewResults = 0;
             var totalSkippedResults = 0;
 
@@ -49,7 +55,8 @@ public class RaceResultService : IRaceResultService
             {
                 try
                 {
-                    var (inserted, skipped) = await CollectRoomAsync(apiClient, raceResultRepository, room);
+                    var (inserted, skipped) = await CollectRoomAsync(
+                        apiClient, raceResultRepository, courseIdsByReportId, room);
                     totalNewResults += inserted;
                     totalSkippedResults += skipped;
 
@@ -79,9 +86,10 @@ public class RaceResultService : IRaceResultService
     }
 
     /// <summary>Stores a room's new results. Returns (inserted, skipped).</summary>
-    private static async Task<(int Inserted, int Skipped)> CollectRoomAsync(
+    private async Task<(int Inserted, int Skipped)> CollectRoomAsync(
         IRetroWFCApiClient apiClient,
         IRaceResultRepository raceResultRepository,
+        Dictionary<long, short> courseIdsByReportId,
         TrackedRoom room)
     {
         var raceResultsByRace = await apiClient.GetRoomRaceResultsAsync(room.Id);
@@ -97,6 +105,7 @@ public class RaceResultService : IRaceResultService
         var timestamp = DateTime.UtcNow;
         var allNewResults = new List<RaceResultEntity>();
         var skipped = 0;
+        var unknownCourses = new List<long>();
 
         foreach (var (raceNumber, raceResults) in raceResultsByRace)
         {
@@ -130,6 +139,18 @@ public class RaceResultService : IRaceResultService
                         continue;
                     }
 
+                    short courseId;
+                    if (result.CourseID is >= 0 and <= short.MaxValue)
+                    {
+                        courseId = (short)result.CourseID;
+                    }
+                    else if (!courseIdsByReportId.TryGetValue(result.CourseID, out courseId))
+                    {
+                        // Casting an unknown ReportId would credit the race to another track.
+                        unknownCourses.Add(result.CourseID);
+                        continue;
+                    }
+
                     allNewResults.Add(new RaceResultEntity
                     {
                         RoomId = room.Id,
@@ -143,7 +164,7 @@ public class RaceResultService : IRaceResultService
                         PlayerCount = result.PlayerCount,
                         FinishPos = correctedPositions.TryGetValue(result.ProfileID, out var pos) ? pos : (short)0,
                         FramesIn1st = result.FramesIn1st,
-                        CourseId = result.CourseID,
+                        CourseId = courseId,
                         EngineClassId = result.EngineClassID,
                         // From the tracker, since closed rooms are no longer in the groups list.
                         IsPublic = room.Type == "anybody",
@@ -151,6 +172,13 @@ public class RaceResultService : IRaceResultService
                     });
                 }
             }
+        }
+
+        if (unknownCourses.Count > 0)
+        {
+            _logger.LogWarning(
+                "Did not store {Count} race results from room {RoomId}: no track has report ID {ReportIds}",
+                unknownCourses.Count, room.Id, string.Join(", ", unknownCourses.Distinct()));
         }
 
         if (allNewResults.Count == 0)

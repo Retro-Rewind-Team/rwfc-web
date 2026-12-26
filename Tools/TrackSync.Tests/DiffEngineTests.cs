@@ -6,241 +6,122 @@ namespace TrackSync.Tests;
 
 public class DiffEngineTests
 {
-    private static DbTrack Track(int id, string name, short courseId, int sortOrder, bool isHidden = false) =>
-        new(id, name, courseId, sortOrder, isHidden, "retro", 3, false);
+    private static DbTrack Db(int id, string name, short courseId, long? reportId, int sortOrder = 1, bool isHidden = false) =>
+        new(id, name, courseId, reportId, "custom", sortOrder, isHidden);
 
-    private static CsvTrackEntry Csv(string name, short courseId, int sortOrder) =>
-        new(name, courseId, sortOrder);
+    private static PackTrack Pack(string name, long reportId, int sortOrder = 1) =>
+        new(name, "custom", $"CT/{reportId}.szs", reportId, sortOrder);
+
+    private static DiffResult Compute(List<PackTrack> pack, List<DbTrack> db, bool? isRename = null) =>
+        DiffEngine.Compute(pack, db, 9046, (_, _) => isRename ?? throw new ShouldAssertException("should not ask"));
 
     [Fact]
     public void Compute_NoChanges_ReturnsEmptyDiff()
     {
-        var csv = new List<CsvTrackEntry> { Csv("Track A", 256, 1) };
-        var db  = new List<DbTrack>       { Track(1, "Track A", 256, 1) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.CourseIdChanges.ShouldBeEmpty();
-        diff.SortOrderChanges.ShouldBeEmpty();
-        diff.NewTracks.ShouldBeEmpty();
-        diff.HiddenTracks.ShouldBeEmpty();
-        diff.ReactivatedTracks.ShouldBeEmpty();
-    }
+        var diff = Compute([Pack("A", 1)], [Db(1, "A", 256, 1), Db(2, "Gone", 9000, null, isHidden: true)]);
 
-    [Fact]
-    public void Compute_CourseIdChanged_AddsToChanges()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("Track A", 260, 1) };
-        var db  = new List<DbTrack>       { Track(1, "Track A", 256, 1) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.CourseIdChanges.Count.ShouldBe(1);
-        diff.CourseIdChanges[0].OldCourseId.ShouldBe((short)256);
-        diff.CourseIdChanges[0].NewCourseId.ShouldBe((short)260);
-        diff.CourseIdChanges[0].TrackId.ShouldBe(1);
-    }
-
-    [Fact]
-    public void Compute_SortOrderChanged_AddsToChanges()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("Track A", 256, 5) };
-        var db  = new List<DbTrack>       { Track(1, "Track A", 256, 1) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.SortOrderChanges.Count.ShouldBe(1);
-        diff.SortOrderChanges[0].OldSortOrder.ShouldBe(1);
-        diff.SortOrderChanges[0].NewSortOrder.ShouldBe(5);
-    }
-
-    [Fact]
-    public void Compute_TrackInCsvButNotDb_AddsToNewTracks()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("New Track", 300, 1) };
-        var db  = new List<DbTrack>();
-        var diff = DiffEngine.Compute(csv, db);
-        diff.NewTracks.Count.ShouldBe(1);
-        diff.NewTracks[0].Name.ShouldBe("New Track");
-        diff.NewTracks[0].CourseId.ShouldBe((short)300);
-    }
-
-    [Fact]
-    public void Compute_VisibleTrackNotInCsv_AddsToHidden()
-    {
-        var csv = new List<CsvTrackEntry>();
-        var db  = new List<DbTrack> { Track(1, "Track A", 256, 1, isHidden: false) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.HiddenTracks.Count.ShouldBe(1);
-        diff.HiddenTracks[0].TrackId.ShouldBe(1);
-    }
-
-    [Fact]
-    public void Compute_RetiredTrackWhoseIdIsReused_IsParkedOnNextFreeId()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("Funky Kongdom", 541, 1) };
-        var db  = new List<DbTrack>
-        {
-            Track(1, "Funky Kongdom", 537, 1),
-            Track(2, "Dreamer", 541, 2),
-            Track(3, "Retired Earlier", 9045, 3, isHidden: true)
-        };
-        var diff = DiffEngine.Compute(csv, db);
-        DiffEngine.GetDistinctCourseMappings(diff).ShouldBe([((short)537, (short)541), ((short)541, (short)9046)]);
-        diff.Warnings.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public void Compute_RetiredTracksSharingAnId_AreParkedTogether()
-    {
-        var db = new List<DbTrack>
-        {
-            Track(1, "Track A", 300, 1),
-            Track(2, "Track A DX", 300, 1),
-            Track(3, "Track B", 301, 2)
-        };
-        var diff = DiffEngine.Compute([], db);
-        diff.CourseIdChanges.Select(c => c.NewCourseId).ShouldBe([(short)9000, (short)9000, (short)9001]);
-        diff.Warnings.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public void Compute_RetiredVariantOfARemainingTrack_KeepsItsCourseId()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("SNES Ghost Valley 1", 259, 1) };
-        var db  = new List<DbTrack>
-        {
-            Track(1, "SNES Ghost Valley 1", 258, 1),
-            Track(2, "SNES Ghost Valley 1 DX", 258, 1)
-        };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.HiddenTracks.Single().TrackId.ShouldBe(2);
-        diff.CourseIdChanges.Single().TrackId.ShouldBe(1);
-        diff.Warnings.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public void Compute_AlreadyHiddenTrackNotInCsv_NotAddedToHidden()
-    {
-        var csv = new List<CsvTrackEntry>();
-        var db  = new List<DbTrack> { Track(1, "Track A", 256, 1, isHidden: true) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.HiddenTracks.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public void Compute_HiddenTrackReappearsInCsv_AddsToReactivated()
-    {
-        var csv = new List<CsvTrackEntry> { Csv("Track A", 256, 1) };
-        var db  = new List<DbTrack>       { Track(1, "Track A", 256, 1, isHidden: true) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.ReactivatedTracks.Count.ShouldBe(1);
-        diff.ReactivatedTracks[0].TrackId.ShouldBe(1);
+        diff.Updates.ShouldBeEmpty();
         diff.NewTracks.ShouldBeEmpty();
     }
 
     [Fact]
-    public void Compute_HiddenTrackReactivatedWithCourseIdChange_AppearsInBothBuckets()
+    public void Compute_KnownTrack_TakesThePacksValuesButKeepsItsCourseId()
     {
-        var csv = new List<CsvTrackEntry> { Csv("Track A", 260, 1) };
-        var db  = new List<DbTrack>       { Track(1, "Track A", 256, 1, isHidden: true) };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.ReactivatedTracks.Count.ShouldBe(1);
-        diff.CourseIdChanges.Count.ShouldBe(1);
+        var before = Db(1, "A", 256, null);
+        var diff = Compute([new PackTrack("A", "retro", "RT/1.szs", 7, 5)], [before]);
+
+        diff.Updates.ShouldBe([new TrackUpdate(before, before with { Category = "retro", ReportId = 7, SortOrder = 5 })]);
     }
 
     [Fact]
-    public void Compute_SharedCourseIdConsistentChange_NoWarning()
+    public void Compute_NewTracks_EachGetTheirOwnUnusedCourseId()
     {
-        var csv = new List<CsvTrackEntry>
-        {
-            Csv("DS Tick-Tock Clock", 340, 1),
-            Csv("Wii U Tick-Tock Clock", 340, 1)
-        };
-        var db = new List<DbTrack>
-        {
-            Track(1, "DS Tick-Tock Clock", 337, 1),
-            Track(2, "Wii U Tick-Tock Clock", 337, 1)
-        };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.Warnings.ShouldBeEmpty();
-        diff.CourseIdChanges.Count.ShouldBe(2);
+        // Two variants of one track share a position, but not a CourseId.
+        var diff = Compute([Pack("A", 1), Pack("A variant", 2)], []);
+
+        diff.NewTracks.Select(t => t.CourseId).ShouldBe([(short)9046, (short)9047]);
     }
 
     [Fact]
-    public void Compute_SharedCourseIdInconsistentChange_AddsWarning()
+    public void Compute_RemovedTrack_IsHiddenAndGivesUpItsReportId()
     {
-        var csv = new List<CsvTrackEntry>
-        {
-            Csv("DS Tick-Tock Clock", 340, 1),
-            Csv("Wii U Tick-Tock Clock", 341, 1)
-        };
-        var db = new List<DbTrack>
-        {
-            Track(1, "DS Tick-Tock Clock", 337, 1),
-            Track(2, "Wii U Tick-Tock Clock", 337, 1)
-        };
-        var diff = DiffEngine.Compute(csv, db);
-        diff.Warnings.Count.ShouldBe(1);
-        diff.Warnings[0].ShouldContain("337");
+        var before = Db(1, "A", 256, 1);
+
+        Compute([], [before]).Updates.ShouldBe([new TrackUpdate(before, before with { ReportId = null, IsHidden = true })]);
     }
 
     [Fact]
-    public void Compute_DuplicateNamesInDb_Throws()
+    public void Compute_NewTrackTookOverAFile_StartsWithItsOwnCourseId()
     {
-        var csv = new List<CsvTrackEntry>();
-        var db = new List<DbTrack>
-        {
-            Track(1, "Track A", 256, 1),
-            Track(2, "Track A", 257, 2)
-        };
-        Should.Throw<InvalidOperationException>(() => DiffEngine.Compute(csv, db));
+        var dreamer = Db(1, "Dreamer", 541, 109);
+        var diff = Compute([Pack("Glacier Mine", 109)], [dreamer], isRename: false);
+
+        diff.Updates.ShouldBe([new TrackUpdate(dreamer, dreamer with { ReportId = null, IsHidden = true })]);
+        diff.NewTracks.ShouldBe([new NewTrack(Pack("Glacier Mine", 109), 9046)]);
     }
 
     [Fact]
-    public void Compute_DuplicateNamesInCsv_ThrowsNamingTheLines()
+    public void Compute_RenamedTrack_KeepsItsCourseId()
     {
-        var csv = new List<CsvTrackEntry>
-        {
-            new("Track A", 256, 1),
-            new("Track B", 257, 2),
-            new("Track A", 573, 3)
-        };
-        var ex = Should.Throw<InvalidOperationException>(() => DiffEngine.Compute(csv, []));
-        ex.Message.ShouldContain("Track A (lines 2, 4)");
+        var before = Db(1, "Old Name", 541, 109);
+        var diff = Compute([Pack("New Name", 109)], [before], isRename: true);
+
+        diff.Updates.ShouldBe([new TrackUpdate(before, before with { Name = "New Name" })]);
+        diff.NewTracks.ShouldBeEmpty();
     }
 
     [Fact]
-    public void GetDistinctCourseMappings_DeduplicatesSharedCourseId()
+    public void Compute_KnownTracksSwappedFiles_AreMatchedByNameWithoutAsking()
     {
-        var diff = new DiffResult(
-            CourseIdChanges:
-            [
-                new(1, "DS Tick-Tock Clock", 337, 340),
-                new(2, "Wii U Tick-Tock Clock", 337, 340)
-            ],
-            SortOrderChanges: [], NewTracks: [], HiddenTracks: [], ReactivatedTracks: [], Warnings: []);
-        var mappings = DiffEngine.GetDistinctCourseMappings(diff);
-        mappings.Count.ShouldBe(1);
-        mappings[0].OldCourseId.ShouldBe((short)337);
-        mappings[0].NewCourseId.ShouldBe((short)340);
+        var diff = Compute([Pack("A", 2), Pack("B", 1)], [Db(1, "A", 256, 1), Db(2, "B", 257, 2)]);
+
+        diff.Updates.Select(u => (u.After.Name, u.After.CourseId, u.After.ReportId))
+            .ShouldBe([("A", (short)256, 2L), ("B", (short)257, 1L)]);
+        diff.NewTracks.ShouldBeEmpty();
     }
 
-    [Theory]
-    [InlineData("SNES Mario Circuit 1", "retro")]
-    [InlineData("N64 Luigi Raceway", "retro")]
-    [InlineData("GBA Peach Circuit", "retro")]
-    [InlineData("GCN Waluigi Stadium", "retro")]
-    [InlineData("DS Tick-Tock Clock", "retro")]
-    [InlineData("Wii U Rainbow Road", "retro")]
-    [InlineData("Wii Rainbow Road", "retro")]
-    [InlineData("3DS Toad Circuit", "retro")]
-    [InlineData("SW Sky-High Sundae", "retro")]
-    [InlineData("SW2 Crown City", "retro")]
-    [InlineData("Tour Vancouver Velocity", "retro")]
-    [InlineData("RMX Mario Circuit 1", "retro")]
-    [InlineData("GP Bananan Ruins", "retro")]
-    [InlineData("Beta Donut Plains 1", "retro")]
-    [InlineData("Moonlit Grounds", "custom")]
-    [InlineData("Thunder Canyon", "custom")]
-    [InlineData("Phendrana Frostbite", "custom")]
-    [InlineData("Wario Circuit", "custom")]
-    public void InferCategory_ReturnsExpectedCategory(string name, string expected)
+    [Fact]
+    public void Compute_HiddenTrackReturns_KeepsItsCourseId()
     {
-        CategoryInferrer.Infer(name).ShouldBe(expected);
+        var before = Db(1, "A", 9001, null, isHidden: true);
+
+        Compute([Pack("A", 1)], [before]).Updates.ShouldBe([new TrackUpdate(before, before with { ReportId = 1, IsHidden = false })]);
+    }
+
+    [Fact]
+    public void Compute_HiddenTrackReturnsOnACourseIdInUse_GetsItsOwn()
+    {
+        var diff = Compute(
+            [Pack("Funky Kongdom", 105), Pack("Reflective Ruins", 200)],
+            [Db(1, "Funky Kongdom", 541, 105), Db(2, "Reflective Ruins", 541, null, isHidden: true)]);
+
+        diff.Updates.Single().After.ShouldBe(Db(2, "Reflective Ruins", 9046, 200));
+    }
+
+    [Fact]
+    public void Compute_VariantsSharingACourseId_AreSplitWithTheFirstInThePackKeepingIt()
+    {
+        var first   = Db(2, "SNES Mario Circuit 1", 256, 1);
+        var variant = Db(1, "SW2 Mario Circuit 1", 256, 2);
+        var diff = Compute([Pack("SNES Mario Circuit 1", 1), Pack("SW2 Mario Circuit 1", 2)], [variant, first]);
+
+        diff.Updates.ShouldBe([new TrackUpdate(variant, variant with { CourseId = 9046 })]);
+    }
+
+    [Fact]
+    public void Compute_OnlyTheVariantRemains_ItKeepsTheCourseId()
+    {
+        var diff = Compute([Pack("SW2 Mario Circuit 1", 2)],
+            [Db(1, "SNES Mario Circuit 1", 256, 1), Db(2, "SW2 Mario Circuit 1", 256, 2)]);
+
+        diff.Updates.Single().After.ShouldBe(Db(1, "SNES Mario Circuit 1", 256, null, isHidden: true));
+    }
+
+    [Fact]
+    public void Compute_Duplicates_Throw()
+    {
+        Should.Throw<InvalidOperationException>(() => Compute([], [Db(1, "A", 256, 1), Db(2, "A", 257, 2)]));
+        Should.Throw<InvalidOperationException>(() => Compute([Pack("A", 1), Pack("A", 2)], []));
+        Should.Throw<InvalidOperationException>(() => Compute([Pack("A", 1), Pack("B", 1)], []));
     }
 }

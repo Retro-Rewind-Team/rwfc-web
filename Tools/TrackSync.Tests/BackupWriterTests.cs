@@ -9,56 +9,21 @@ public class BackupWriterTests
     [Fact]
     public void Write_ThenRead_RoundtripsAllFields()
     {
-        var dir = Path.GetTempPath();
-        var data = new BackupData(
-            Timestamp: new DateTime(2026, 6, 3, 14, 30, 22, 500, DateTimeKind.Utc),
-            UpdateCutoff: new DateTime(2026, 6, 3, 18, 0, 0, DateTimeKind.Utc),
-            Tracks:
-            [
-                new BackupTrack(42, "GCN Waluigi Stadium", 319, 63, false)
-            ],
-            RaceResultCourseMappings:
-            [
-                new CourseIdMapping(319, 321)
-            ]);
-
-        var path = BackupWriter.Write(data, dir);
-
-        try
-        {
-            var loaded = BackupWriter.Read(path);
-            loaded.Timestamp.ShouldBe(data.Timestamp);
-            loaded.UpdateCutoff.ShouldBe(data.UpdateCutoff);
-            loaded.Tracks.Count.ShouldBe(1);
-            loaded.Tracks[0].Id.ShouldBe(42);
-            loaded.Tracks[0].Name.ShouldBe("GCN Waluigi Stadium");
-            loaded.Tracks[0].CourseId.ShouldBe((short)319);
-            loaded.Tracks[0].SortOrder.ShouldBe(63);
-            loaded.Tracks[0].IsHidden.ShouldBe(false);
-            loaded.RaceResultCourseMappings.Count.ShouldBe(1);
-            loaded.RaceResultCourseMappings[0].OldCourseId.ShouldBe((short)319);
-            loaded.RaceResultCourseMappings[0].NewCourseId.ShouldBe((short)321);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
-    }
-
-    [Fact]
-    public void Write_FilenameContainsTimestampWithMilliseconds()
-    {
-        var dir = Path.GetTempPath();
         var data = new BackupData(
             Timestamp: new DateTime(2026, 6, 3, 14, 30, 22, 123, DateTimeKind.Utc),
-            UpdateCutoff: new DateTime(2026, 6, 3, 18, 0, 0, DateTimeKind.Utc),
-            Tracks: [],
-            RaceResultCourseMappings: []);
+            Tracks:
+            [
+                new DbTrack(42, "GCN Waluigi Stadium", 319, 4175845101, "retro", 63, false),
+                new DbTrack(43, "Dreamer", 9046, null, "custom", 312, true)
+            ]);
 
-        var path = BackupWriter.Write(data, dir);
+        var path = BackupWriter.Write(data, Path.GetTempPath());
         try
         {
-            Path.GetFileName(path).ShouldStartWith("track_sync_backup_20260603_143022123");
+            Path.GetFileName(path).ShouldBe("track_sync_backup_20260603_143022123Z.json");
+            var loaded = BackupWriter.Read(path);
+            loaded.Timestamp.ShouldBe(data.Timestamp);
+            loaded.Tracks.ShouldBe(data.Tracks);
         }
         finally
         {
@@ -67,8 +32,31 @@ public class BackupWriterTests
     }
 
     [Fact]
-    public void Read_FileNotFound_ThrowsFileNotFoundException()
+    public void Read_BackupFromBeforeCourseIdsWerePermanent_Throws()
     {
-        Should.Throw<FileNotFoundException>(() => BackupWriter.Read("nonexistent.json"));
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path,
+                """
+                {
+                  "Timestamp": "2026-06-03T14:30:22Z",
+                  "UpdateCutoff": "2026-06-03T18:00:00Z",
+                  "Tracks": [{ "Id": 42, "Name": "GCN Waluigi Stadium", "CourseId": 319, "SortOrder": 63, "IsHidden": false }],
+                  "RaceResultCourseMappings": [{ "OldCourseId": 319, "NewCourseId": 321 }]
+                }
+                """);
+            Should.Throw<InvalidDataException>(() => BackupWriter.Read(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Read_MissingFile_ThrowsFileNotFound()
+    {
+        Should.Throw<FileNotFoundException>(() => BackupWriter.Read("does_not_exist_xyz.json"));
     }
 }

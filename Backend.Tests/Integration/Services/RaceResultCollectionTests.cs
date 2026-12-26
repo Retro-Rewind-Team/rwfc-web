@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using NSubstitute;
 using RetroRewindWebsite.Data;
+using RetroRewindWebsite.Models.Entities.TimeTrial;
 using RetroRewindWebsite.Models.External;
 using RetroRewindWebsite.Services.Application;
 using RetroRewindWebsite.Services.Domain;
@@ -25,6 +26,9 @@ namespace RetroRewindWebsite.Tests.Integration.Services;
 public class RaceResultCollectionTests : IAsyncLifetime
 {
     private const string RoomId = "rrc-1";
+    private const string TrackPrefix = "RRC Test ";
+    private const long MainReportId = 4175845101;
+    private const long VariantReportId = 943216878;
 
     private CustomWebApplicationFactory _factory = null!;
     private readonly IRetroWFCApiClient _apiClient = Substitute.For<IRetroWFCApiClient>();
@@ -42,6 +46,7 @@ public class RaceResultCollectionTests : IAsyncLifetime
         {
             var db = scope.ServiceProvider.GetRequiredService<LeaderboardDbContext>();
             await db.RaceResults.Where(r => r.RoomId == RoomId).ExecuteDeleteAsync();
+            await db.Tracks.Where(t => t.Name.StartsWith(TrackPrefix)).ExecuteDeleteAsync();
         }
 
         await _factory.DisposeAsync();
@@ -174,6 +179,73 @@ public class RaceResultCollectionTests : IAsyncLifetime
 
         await _apiClient.Received(1 + RecentRoomTracker.ClosedRoomPolls)
             .GetRoomRaceResultsAsync(RoomId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task SkipsRacesWithAnUnknownReportIdAndStillStoresTheRest()
+    {
+        // Wraps to course 300 when cast to short.
+        var unknown = Result(profileId: 801, seconds: 90f, playerCount: 1);
+        unknown.CourseID = 2147483948;
+        StubOpenRoom();
+        StubResults(new() { [1] = [unknown], [2] = [Result(profileId: 801, seconds: 95f, playerCount: 1)] });
+
+        await CollectAsync();
+
+        (await StoredRaceAsync(1)).ShouldBeEmpty();
+        (await StoredRaceAsync(2)).Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task StoresAReportIdAsTheCourseIdOfItsTrack()
+    {
+        await StoreTracksAsync();
+        var newGame = Result(profileId: 901, seconds: 90f, playerCount: 1);
+        newGame.CourseID = MainReportId;
+        var newGameVariant = Result(profileId: 901, seconds: 91f, playerCount: 1);
+        newGameVariant.CourseID = VariantReportId;
+        var oldGame = Result(profileId: 901, seconds: 92f, playerCount: 1);
+        oldGame.CourseID = 701;
+        StubOpenRoom();
+        StubResults(new() { [1] = [newGame], [2] = [newGameVariant], [3] = [oldGame] });
+
+        await CollectAsync();
+
+        (await StoredRaceAsync(1))[901].CourseId.ShouldBe((short)700);
+        (await StoredRaceAsync(2))[901].CourseId.ShouldBe((short)701);
+        (await StoredRaceAsync(3))[901].CourseId.ShouldBe((short)701);
+    }
+
+    [Fact]
+    public async Task RoomBrowserNamesTheTrackBehindAReportId()
+    {
+        await StoreTracksAsync();
+        var group = new Group
+        {
+            Id = RoomId,
+            Game = "mariokartwii",
+            Type = "anybody",
+            Players = [],
+            Race = new Race { Num = 1, Course = VariantReportId, Cc = 1 }
+        };
+        _apiClient.GetActiveGroupsAsync(Arg.Any<CancellationToken>()).Returns([group]);
+
+        var rooms = _factory.Services.GetRequiredService<IRoomStatusService>();
+        await rooms.RefreshRoomDataAsync(persistSnapshot: false);
+
+        var race = (await rooms.GetLatestStatusAsync())!.Rooms.ShouldHaveSingleItem().Race!;
+        race.Course.ShouldBe(701);
+        race.TrackName.ShouldBe(TrackPrefix + "Variant");
+    }
+
+    private async Task StoreTracksAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<LeaderboardDbContext>();
+        db.Tracks.AddRange(
+            new TrackEntity { Name = TrackPrefix + "Main", Category = "retro", Laps = 3, CourseId = 700, ReportId = MainReportId },
+            new TrackEntity { Name = TrackPrefix + "Variant", Category = "retro", Laps = 3, CourseId = 701, ReportId = VariantReportId });
+        await db.SaveChangesAsync();
     }
 
     private void StubOpenRoom() =>

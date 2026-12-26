@@ -39,14 +39,44 @@ public class RetroWFCApiClientTests
         logger.Levels.ShouldContain(LogLevel.Error);
     }
 
-    private static RetroWFCApiClient CreateClient(HttpStatusCode status, RecordingLogger logger) =>
-        new(new HttpClient(new StubHandler(status)), new ConfigurationBuilder().Build(), logger);
+    // CRC32 of "RT/0.szs"-style filenames, above the range of an int.
+    private const long FilenameHash = 4175845101;
 
-    private sealed class StubHandler(HttpStatusCode status) : HttpMessageHandler
+    [Fact]
+    public async Task OneRoomOnAFilenameHashDoesNotEmptyTheRoomList()
+    {
+        var client = CreateClient(HttpStatusCode.OK, new RecordingLogger(), $$$"""
+            [
+              {"id":"A","game":"mariokartwii","type":"anybody","players":{},"race":{"num":1,"course":300,"cc":1}},
+              {"id":"B","game":"mariokartwii","type":"anybody","players":{},"race":{"num":4,"course":{{{FilenameHash}}},"cc":1}}
+            ]
+            """);
+
+        var groups = await client.GetActiveGroupsAsync(TestContext.Current.CancellationToken);
+
+        groups.Select(g => g.Race!.Course).ShouldBe([300, FilenameHash]);
+    }
+
+    [Fact]
+    public async Task ReadsRaceResultsWithAFilenameHash()
+    {
+        var client = CreateClient(HttpStatusCode.OK, new RecordingLogger(), $$$"""
+            {"results":{"1":[{"ProfileID":1,"CourseID":{{{FilenameHash}}}}]}}
+            """);
+
+        var results = await client.GetRoomRaceResultsAsync("ABCDEF", TestContext.Current.CancellationToken);
+
+        results[1].ShouldHaveSingleItem().CourseID.ShouldBe(FilenameHash);
+    }
+
+    private static RetroWFCApiClient CreateClient(HttpStatusCode status, RecordingLogger logger, string body = "") =>
+        new(new HttpClient(new StubHandler(status, body)), new ConfigurationBuilder().Build(), logger);
+
+    private sealed class StubHandler(HttpStatusCode status, string body) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(status));
+            Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body) });
     }
 
     private sealed class RecordingLogger : ILogger<RetroWFCApiClient>

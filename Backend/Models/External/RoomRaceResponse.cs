@@ -15,6 +15,6 @@ public class RaceResult
     public short PlayerCount { get; set; }
     public short FinishPos { get; set; }
     public int FramesIn1st { get; set; }
-    public short CourseID { get; set; }
+    public long CourseID { get; set; } // CourseId or ReportId, see Race.Course
     public short EngineClassID { get; set; }
 }
