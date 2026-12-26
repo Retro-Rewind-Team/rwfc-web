@@ -20,6 +20,9 @@ public record DiffResult(
 
 public static class DiffEngine
 {
+    // Far above any real Pulsar id. Tracks retired before this tool existed already sit on 9000 and up.
+    private const int FirstParkedCourseId = 9000;
+
     public static DiffResult Compute(List<CsvTrackEntry> csvEntries, List<DbTrack> dbTracks)
     {
         var dbDuplicates = dbTracks.GroupBy(t => t.Name).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
@@ -60,8 +63,20 @@ public static class DiffEngine
                 sortOrderChanges.Add(new SortOrderChange(db.Id, db.Name, db.SortOrder, csv.SortOrder));
         }
 
-        foreach (var db in dbTracks.Where(t => !t.IsHidden && !csvByName.ContainsKey(t.Name)))
-            hiddenTracks.Add(new HiddenTrack(db.Id, db.Name));
+        // RaceResults only stores a CourseId, so a retired track that kept its id would hand its race
+        // history to whichever track takes that id next. Park it on an unused id instead, unless a
+        // remaining track shares the id and so owns that history.
+        var keptCourseIds = dbTracks.Where(t => csvByName.ContainsKey(t.Name)).Select(t => t.CourseId).ToHashSet();
+        var nextParkedId  = Math.Max(FirstParkedCourseId, dbTracks.Select(t => t.CourseId + 1).DefaultIfEmpty().Max());
+
+        foreach (var group in dbTracks.Where(t => !t.IsHidden && !csvByName.ContainsKey(t.Name)).GroupBy(t => t.CourseId))
+        {
+            hiddenTracks.AddRange(group.Select(t => new HiddenTrack(t.Id, t.Name)));
+            if (keptCourseIds.Contains(group.Key)) continue;
+
+            var parkedId = checked((short)nextParkedId++);
+            courseIdChanges.AddRange(group.Select(t => new CourseIdChange(t.Id, t.Name, t.CourseId, parkedId)));
+        }
 
         // Warn if tracks sharing an old CourseId get different new CourseIds
         foreach (var group in courseIdChanges.GroupBy(c => c.OldCourseId))
