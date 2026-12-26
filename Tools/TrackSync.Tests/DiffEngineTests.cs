@@ -70,6 +70,50 @@ public class DiffEngineTests
     }
 
     [Fact]
+    public void Compute_RetiredTrackWhoseIdIsReused_IsParkedOnNextFreeId()
+    {
+        var csv = new List<CsvTrackEntry> { Csv("Funky Kongdom", 541, 1) };
+        var db  = new List<DbTrack>
+        {
+            Track(1, "Funky Kongdom", 537, 1),
+            Track(2, "Dreamer", 541, 2),
+            Track(3, "Retired Earlier", 9045, 3, isHidden: true)
+        };
+        var diff = DiffEngine.Compute(csv, db);
+        DiffEngine.GetDistinctCourseMappings(diff).ShouldBe([((short)537, (short)541), ((short)541, (short)9046)]);
+        diff.Warnings.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Compute_RetiredTracksSharingAnId_AreParkedTogether()
+    {
+        var db = new List<DbTrack>
+        {
+            Track(1, "Track A", 300, 1),
+            Track(2, "Track A DX", 300, 1),
+            Track(3, "Track B", 301, 2)
+        };
+        var diff = DiffEngine.Compute([], db);
+        diff.CourseIdChanges.Select(c => c.NewCourseId).ShouldBe([(short)9000, (short)9000, (short)9001]);
+        diff.Warnings.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Compute_RetiredVariantOfARemainingTrack_KeepsItsCourseId()
+    {
+        var csv = new List<CsvTrackEntry> { Csv("SNES Ghost Valley 1", 259, 1) };
+        var db  = new List<DbTrack>
+        {
+            Track(1, "SNES Ghost Valley 1", 258, 1),
+            Track(2, "SNES Ghost Valley 1 DX", 258, 1)
+        };
+        var diff = DiffEngine.Compute(csv, db);
+        diff.HiddenTracks.Single().TrackId.ShouldBe(2);
+        diff.CourseIdChanges.Single().TrackId.ShouldBe(1);
+        diff.Warnings.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void Compute_AlreadyHiddenTrackNotInCsv_NotAddedToHidden()
     {
         var csv = new List<CsvTrackEntry>();

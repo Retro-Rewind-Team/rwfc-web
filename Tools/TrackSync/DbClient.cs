@@ -166,6 +166,7 @@ public class DbClient(string connectionString)
                 sb.Append($"""END WHERE "CourseId" IN ({inList}) AND "RaceTimestamp"<@cutoff""");
                 p.Add(new NpgsqlParameter("cutoff", NpgsqlDbType.TimestampTz) { Value = backup.UpdateCutoff });
                 await using var cmd = new NpgsqlCommand(sb.ToString(), conn, tx);
+                cmd.CommandTimeout = 0; // no timeout, same as the forward update
                 cmd.Parameters.AddRange(p.ToArray());
                 await cmd.ExecuteNonQueryAsync();
             }

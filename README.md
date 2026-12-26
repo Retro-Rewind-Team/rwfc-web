@@ -394,4 +394,8 @@ dotnet run --project Tools/TrackSync -- --restore <backup-path> [--connection <c
 
 **`--allow-warnings` exists for one specific case.** If several tracks share an old `CourseId` but the CSV maps them to different new ones, the sync stops. Applying that would move race history onto the wrong track. Check each warning before overriding it.
 
+Build the CSV from `ConfigRT.pul` and `ConfigCT.pul` only. `ConfigBT.pul` holds battle arenas, whose names clash with race tracks.
+
+Tracks missing from the CSV are hidden and moved, with their race history, to an unused `CourseId` from 9000 up. Pulsar gives their old id to another track, which would otherwise inherit those races.
+
 `--update-time` bounds which `RaceResults` rows get their `CourseId` remapped. If the tool reports that 0 rows would be updated, that is usually a sign the timestamp is wrong or in the future.
