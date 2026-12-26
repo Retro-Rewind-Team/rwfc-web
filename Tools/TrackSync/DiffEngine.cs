@@ -1,110 +1,78 @@
 ﻿namespace TrackSync;
 
-public record DbTrack(
-    int Id, string Name, short CourseId, int SortOrder,
-    bool IsHidden, string Category, short Laps, bool SupportsGlitch);
+public record DbTrack(int Id, string Name, short CourseId, long? ReportId, string Category, int SortOrder, bool IsHidden);
 
-public record CourseIdChange(int TrackId, string Name, short OldCourseId, short NewCourseId);
-public record SortOrderChange(int TrackId, string Name, int OldSortOrder, int NewSortOrder);
-public record NewTrack(string Name, short CourseId, int SortOrder);
-public record HiddenTrack(int TrackId, string Name);
-public record ReactivatedTrack(int TrackId, string Name);
-
-public record DiffResult(
-    List<CourseIdChange> CourseIdChanges,
-    List<SortOrderChange> SortOrderChanges,
-    List<NewTrack> NewTracks,
-    List<HiddenTrack> HiddenTracks,
-    List<ReactivatedTrack> ReactivatedTracks,
-    List<string> Warnings);
+public record TrackUpdate(DbTrack Before, DbTrack After);
+public record NewTrack(PackTrack Track, short CourseId, short Laps = 3, bool SupportsGlitch = false);
+public record DiffResult(List<TrackUpdate> Updates, List<NewTrack> NewTracks);
 
 public static class DiffEngine
 {
-    // Far above any real Pulsar id. Tracks retired before this tool existed already sit on 9000 and up.
-    private const int FirstParkedCourseId = 9000;
-
-    public static DiffResult Compute(List<CsvTrackEntry> csvEntries, List<DbTrack> dbTracks)
+    /// <summary>
+    /// Compares the pack with the database. RaceResults refer to tracks by CourseId, so a track keeps
+    /// its CourseId for good and no two tracks may share one. Variants of one track did share one while the
+    /// game reported slots: the first in the pack keeps it, with the races they have in common.
+    /// </summary>
+    /// <param name="nextCourseId">First CourseId that no track or race result has used.</param>
+    /// <param name="isRename">
+    /// Asked when a track is gone and a new name has its file. The data can't tell a rename from a new
+    /// track that took over the file, and guessing wrong gives the new track someone else's races.
+    /// </param>
+    public static DiffResult Compute(
+        List<PackTrack> pack, List<DbTrack> dbTracks, int nextCourseId, Func<DbTrack, PackTrack, bool> isRename)
     {
-        var dbDuplicates = dbTracks.GroupBy(t => t.Name).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
-        if (dbDuplicates.Count > 0)
-            throw new InvalidOperationException($"Duplicate track names in DB: {string.Join(", ", dbDuplicates)}");
+        ThrowOnDuplicates(dbTracks.Select(t => t.Name), "track names in DB");
+        ThrowOnDuplicates(pack.Select(t => t.Name), "track names in pack");
+        ThrowOnDuplicates(pack.Select(t => t.ReportId), "filename ids in pack");
 
-        // SortOrder is the 1-based data row, so the file line is SortOrder + 1 (header is line 1).
-        var csvDuplicates = csvEntries.GroupBy(e => e.Name).Where(g => g.Count() > 1)
-            .Select(g => $"{g.Key} (lines {string.Join(", ", g.Select(e => e.SortOrder + 1).Distinct())})").ToList();
-        if (csvDuplicates.Count > 0)
-            throw new InvalidOperationException($"Duplicate track names in CSV: {string.Join("; ", csvDuplicates)}");
+        var dbByName    = dbTracks.ToDictionary(t => t.Name);
+        var packNames   = pack.Select(t => t.Name).ToHashSet();
+        var goneByFile  = dbTracks.Where(t => !t.IsHidden && t.ReportId is not null && !packNames.Contains(t.Name))
+            .ToDictionary(t => t.ReportId!.Value);
+        var visibleIds  = dbTracks.Where(t => !t.IsHidden).Select(t => t.CourseId).ToHashSet();
 
-        var csvByName = csvEntries.ToDictionary(e => e.Name);
-        var dbByName  = dbTracks.ToDictionary(t => t.Name);
+        var updates   = new List<TrackUpdate>();
+        var newTracks = new List<NewTrack>();
+        var kept      = new HashSet<int>();
+        var claimed   = new HashSet<short>();
 
-        var courseIdChanges   = new List<CourseIdChange>();
-        var sortOrderChanges  = new List<SortOrderChange>();
-        var newTracks         = new List<NewTrack>();
-        var hiddenTracks      = new List<HiddenTrack>();
-        var reactivatedTracks = new List<ReactivatedTrack>();
-        var warnings          = new List<string>();
-
-        foreach (var csv in csvEntries)
+        foreach (var track in pack)
         {
-            if (!dbByName.TryGetValue(csv.Name, out var db))
+            if (!dbByName.TryGetValue(track.Name, out var before)
+                && goneByFile.TryGetValue(track.ReportId, out var gone) && isRename(gone, track))
+                before = gone;
+
+            if (before is null)
             {
-                newTracks.Add(new NewTrack(csv.Name, csv.CourseId, csv.SortOrder));
+                newTracks.Add(new NewTrack(track, checked((short)nextCourseId++)));
                 continue;
             }
 
-            if (db.IsHidden)
-                reactivatedTracks.Add(new ReactivatedTrack(db.Id, db.Name));
-
-            if (db.CourseId != csv.CourseId)
-                courseIdChanges.Add(new CourseIdChange(db.Id, db.Name, db.CourseId, csv.CourseId));
-
-            if (db.SortOrder != csv.SortOrder)
-                sortOrderChanges.Add(new SortOrderChange(db.Id, db.Name, db.SortOrder, csv.SortOrder));
+            kept.Add(before.Id);
+            // Tracks hidden before CourseIds became permanent can sit on one that a visible track uses.
+            var needsCourseId = (before.IsHidden && visibleIds.Contains(before.CourseId)) || !claimed.Add(before.CourseId);
+            updates.Add(new TrackUpdate(before, before with
+            {
+                Name = track.Name,
+                CourseId = needsCourseId ? checked((short)nextCourseId++) : before.CourseId,
+                ReportId = track.ReportId,
+                Category = track.Category,
+                SortOrder = track.SortOrder,
+                IsHidden = false
+            }));
         }
 
-        // RaceResults only stores a CourseId, so a retired track that kept its id would hand its race
-        // history to whichever track takes that id next. Park it on an unused id instead, unless a
-        // remaining track shares the id and so owns that history.
-        var keptCourseIds = dbTracks.Where(t => csvByName.ContainsKey(t.Name)).Select(t => t.CourseId).ToHashSet();
-        var nextParkedId  = Math.Max(FirstParkedCourseId, dbTracks.Select(t => t.CourseId + 1).DefaultIfEmpty().Max());
+        // The game reuses the filenames of removed tracks, so a removed track has to give up its ReportId.
+        updates.AddRange(dbTracks.Where(t => !kept.Contains(t.Id))
+            .Select(t => new TrackUpdate(t, t with { ReportId = null, IsHidden = true })));
 
-        foreach (var group in dbTracks.Where(t => !t.IsHidden && !csvByName.ContainsKey(t.Name)).GroupBy(t => t.CourseId))
-        {
-            hiddenTracks.AddRange(group.Select(t => new HiddenTrack(t.Id, t.Name)));
-            if (keptCourseIds.Contains(group.Key)) continue;
-
-            var parkedId = checked((short)nextParkedId++);
-            courseIdChanges.AddRange(group.Select(t => new CourseIdChange(t.Id, t.Name, t.CourseId, parkedId)));
-        }
-
-        // Warn if tracks sharing an old CourseId get different new CourseIds
-        foreach (var group in courseIdChanges.GroupBy(c => c.OldCourseId))
-        {
-            var distinctNew = group.Select(c => c.NewCourseId).Distinct().ToList();
-            if (distinctNew.Count > 1)
-                warnings.Add(
-                    $"WARNING: CourseId {group.Key} is shared by multiple tracks but they have inconsistent new CourseIds: " +
-                    string.Join(", ", group.Select(c => $"{c.Name}→{c.NewCourseId}")));
-        }
-
-        return new DiffResult(courseIdChanges, sortOrderChanges, newTracks, hiddenTracks, reactivatedTracks, warnings);
+        return new DiffResult([.. updates.Where(u => u.Before != u.After)], newTracks);
     }
 
-    public static List<(short OldCourseId, short NewCourseId)> GetDistinctCourseMappings(DiffResult diff) =>
-        diff.CourseIdChanges
-            .Select(c => (c.OldCourseId, c.NewCourseId))
-            .DistinctBy(m => m.OldCourseId)
-            .ToList();
-}
-
-public static class CategoryInferrer
-{
-    private static readonly string[] RetroPrefixes =
-        ["Wii U ", "SW2 ", "3DS ", "SNES ", "N64 ", "GBA ", "GCN ", "DS ", "Wii ", "SW ", "Tour ", "RMX ", "GP ", "Beta "];
-
-    public static string Infer(string trackName) =>
-        RetroPrefixes.Any(p => trackName.StartsWith(p, StringComparison.Ordinal))
-            ? "retro"
-            : "custom";
+    private static void ThrowOnDuplicates<T>(IEnumerable<T> values, string what)
+    {
+        var duplicates = values.GroupBy(v => v).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+        if (duplicates.Count > 0)
+            throw new InvalidOperationException($"Duplicate {what}: {string.Join(", ", duplicates)}");
+    }
 }

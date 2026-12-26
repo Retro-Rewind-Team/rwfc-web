@@ -3,20 +3,17 @@ namespace TrackSync;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-public record BackupTrack(int Id, string Name, short CourseId, int SortOrder, bool IsHidden);
-public record CourseIdMapping(short OldCourseId, short NewCourseId);
-public record BackupData(
-    DateTime Timestamp,
-    DateTime UpdateCutoff,
-    List<BackupTrack> Tracks,
-    List<CourseIdMapping> RaceResultCourseMappings);
+public record BackupData(DateTime Timestamp, List<DbTrack> Tracks);
 
 public static class BackupWriter
 {
     private static readonly JsonSerializerOptions Options = new()
     {
         WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        // Backups from when a sync also rewrote RaceResults have more fields. Restoring only their tracks
+        // would put those on CourseIds that no longer match their races, so refuse them.
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
 
     public static string Write(BackupData data, string directory)
@@ -32,7 +29,14 @@ public static class BackupWriter
     {
         if (!File.Exists(path))
             throw new FileNotFoundException($"Backup file not found: {path}");
-        return JsonSerializer.Deserialize<BackupData>(File.ReadAllText(path), Options)
-            ?? throw new InvalidDataException("Failed to deserialize backup file.");
+        try
+        {
+            return JsonSerializer.Deserialize<BackupData>(File.ReadAllText(path), Options)
+                ?? throw new InvalidDataException("Failed to deserialize backup file.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"Not a backup this version of the tool can restore: {ex.Message}", ex);
+        }
     }
 }

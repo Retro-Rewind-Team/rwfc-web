@@ -184,3 +184,6 @@ dist
 .yarn/install-state.gz
 .pnp.*
 **/publish
+
+# Backups written by Tools/TrackSync
+track_sync_backup_*.json

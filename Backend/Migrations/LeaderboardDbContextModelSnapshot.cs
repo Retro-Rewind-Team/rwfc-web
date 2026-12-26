@@ -566,6 +566,9 @@ namespace RetroRewindWebsite.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<long?>("ReportId")
+                        .HasColumnType("bigint");
+
                     b.Property<int>("SortOrder")
                         .HasColumnType("integer");
 
@@ -575,6 +578,9 @@ namespace RetroRewindWebsite.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("Category");
+
+                    b.HasIndex("ReportId")
+                        .IsUnique();
 
                     b.HasIndex("SupportsGlitch");
 

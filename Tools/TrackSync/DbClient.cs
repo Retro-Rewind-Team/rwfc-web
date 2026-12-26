@@ -2,197 +2,97 @@
 
 using Npgsql;
 using NpgsqlTypes;
-using System.Text;
-
-public record NewTrackDetails(
-    string Name, short CourseId, int SortOrder,
-    string Category, short Laps, bool SupportsGlitch);
 
 public class DbClient(string connectionString)
 {
-    public async Task<List<DbTrack>> LoadTracksAsync()
+    // Far above any slot id in the game. Tracks removed by earlier syncs already sit on 9000 and up.
+    private const int FirstOwnCourseId = 9000;
+
+    public async Task<(List<DbTrack> Tracks, int NextCourseId)> LoadAsync()
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(
-            """
-            SELECT "Id","Name","CourseId","SortOrder","IsHidden","Category","Laps","SupportsGlitch"
-            FROM "Tracks"
-            """, conn);
-        await using var reader = await cmd.ExecuteReaderAsync();
+
         var tracks = new List<DbTrack>();
-        while (await reader.ReadAsync())
-            tracks.Add(new DbTrack(
-                reader.GetInt32(0), reader.GetString(1), reader.GetInt16(2),
-                reader.GetInt32(3), reader.GetBoolean(4), reader.GetString(5),
-                reader.GetInt16(6), reader.GetBoolean(7)));
-        return tracks;
-    }
-
-    public async Task<int> CountRaceResultsAffectedAsync(
-        List<(short OldCourseId, short NewCourseId)> mappings, DateTime cutoff)
-    {
-        if (mappings.Count == 0) return 0;
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        var inClause = string.Join(",", mappings.Select((_, i) => $"@old{i}"));
-        await using var cmd = new NpgsqlCommand(
-            $"""SELECT COUNT(*) FROM "RaceResults" WHERE "CourseId" IN ({inClause}) AND "RaceTimestamp" < @cutoff""",
-            conn);
-        for (int i = 0; i < mappings.Count; i++)
-            cmd.Parameters.AddWithValue($"old{i}", mappings[i].OldCourseId);
-        cmd.Parameters.Add(new NpgsqlParameter("cutoff", NpgsqlDbType.TimestampTz) { Value = cutoff });
-        var result = await cmd.ExecuteScalarAsync();
-        return result is null or DBNull ? 0 : Convert.ToInt32(result);
-    }
-
-    public async Task ApplyDiffAsync(DiffResult diff, List<NewTrackDetails> newTrackDetails, DateTime cutoff)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var tx = await conn.BeginTransactionAsync();
-        try
+        await using (var cmd = new NpgsqlCommand(
+            """SELECT "Id","Name","CourseId","ReportId","Category","SortOrder","IsHidden" FROM "Tracks" """, conn))
+        await using (var reader = await cmd.ExecuteReaderAsync())
         {
-            // Step 1: Update Tracks.CourseId by Id (no cascade risk in Tracks table itself)
-            foreach (var c in diff.CourseIdChanges)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """UPDATE "Tracks" SET "CourseId"=@n WHERE "Id"=@id""", conn, tx);
-                cmd.Parameters.AddWithValue("n", c.NewCourseId);
-                cmd.Parameters.AddWithValue("id", c.TrackId);
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            // Step 2: Update RaceResults.CourseId with a single CASE statement to avoid
-            // cascade corruption when CourseIds shift into each other's old values
-            var mappings = DiffEngine.GetDistinctCourseMappings(diff);
-            if (mappings.Count > 0)
-            {
-                var sb = new StringBuilder("""UPDATE "RaceResults" SET "CourseId"=CASE "CourseId" """);
-                var p = new List<NpgsqlParameter>();
-                for (int i = 0; i < mappings.Count; i++)
-                {
-                    sb.Append($"WHEN @old{i} THEN @new{i} ");
-                    p.Add(new NpgsqlParameter($"old{i}", mappings[i].OldCourseId));
-                    p.Add(new NpgsqlParameter($"new{i}", mappings[i].NewCourseId));
-                }
-                var inList = string.Join(",", Enumerable.Range(0, mappings.Count).Select(i => $"@old{i}"));
-                sb.Append($"""END WHERE "CourseId" IN ({inList}) AND "RaceTimestamp"<@cutoff""");
-                p.Add(new NpgsqlParameter("cutoff", NpgsqlDbType.TimestampTz) { Value = cutoff });
-                await using var cmd = new NpgsqlCommand(sb.ToString(), conn, tx);
-                cmd.CommandTimeout = 0; // no timeout; bulk RaceResults update can run long on large tables
-                cmd.Parameters.AddRange(p.ToArray());
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            // Step 3: Update SortOrder
-            foreach (var c in diff.SortOrderChanges)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """UPDATE "Tracks" SET "SortOrder"=@n WHERE "Id"=@id""", conn, tx);
-                cmd.Parameters.AddWithValue("n", c.NewSortOrder);
-                cmd.Parameters.AddWithValue("id", c.TrackId);
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            // Step 4: Re-activate hidden tracks (IsHidden = false)
-            foreach (var t in diff.ReactivatedTracks)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """UPDATE "Tracks" SET "IsHidden"=false WHERE "Id"=@id""", conn, tx);
-                cmd.Parameters.AddWithValue("id", t.TrackId);
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            // Step 5: Hide removed tracks (IsHidden = true)
-            foreach (var t in diff.HiddenTracks)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """UPDATE "Tracks" SET "IsHidden"=true WHERE "Id"=@id""", conn, tx);
-                cmd.Parameters.AddWithValue("id", t.TrackId);
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            // Step 6: Insert new tracks
-            foreach (var t in newTrackDetails)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """
-                    INSERT INTO "Tracks"
-                        ("Name","CourseId","Category","Laps","SupportsGlitch","IsHidden","SortOrder","CreatedAt")
-                    VALUES
-                        (@name,@courseId,@category,@laps,@sg,false,@so,@now)
-                    """, conn, tx);
-                cmd.Parameters.AddWithValue("name", t.Name);
-                cmd.Parameters.AddWithValue("courseId", t.CourseId);
-                cmd.Parameters.AddWithValue("category", t.Category);
-                cmd.Parameters.AddWithValue("laps", t.Laps);
-                cmd.Parameters.AddWithValue("sg", t.SupportsGlitch);
-                cmd.Parameters.AddWithValue("so", t.SortOrder);
-                cmd.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = DateTime.UtcNow });
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            await tx.CommitAsync();
+            while (await reader.ReadAsync())
+                tracks.Add(new DbTrack(
+                    reader.GetInt32(0), reader.GetString(1), reader.GetInt16(2),
+                    reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                    reader.GetString(4), reader.GetInt32(5), reader.GetBoolean(6)));
         }
-        catch
-        {
-            await tx.RollbackAsync();
-            throw;
-        }
+
+        // Includes RaceResults, so a new track never inherits the races of a track row that was deleted.
+        await using var next = new NpgsqlCommand(
+            $"""
+            SELECT GREATEST({FirstOwnCourseId - 1},
+                (SELECT MAX("CourseId") FROM "Tracks"),
+                (SELECT MAX("CourseId") FROM "RaceResults")) + 1
+            """, conn);
+        return (tracks, (int)(await next.ExecuteScalarAsync())!);
     }
 
-    public async Task ApplyRestoreAsync(BackupData backup)
+    /// <summary>
+    /// Writes <paramref name="tracks"/> over the existing rows with the same Id and inserts
+    /// <paramref name="newTracks"/>, all or nothing. A restore is this same write with the backed-up rows.
+    /// </summary>
+    public async Task SaveAsync(List<DbTrack> tracks, List<NewTrack> newTracks)
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync();
-        await using var tx = await conn.BeginTransactionAsync();
-        try
-        {
-            // Step 1: Reverse RaceResults.CourseId with single CASE (new->old)
-            // Uses CASE for the same reason as forward direction: shift cascades
-            var mappings = backup.RaceResultCourseMappings;
-            if (mappings.Count > 0)
-            {
-                var sb = new StringBuilder("""UPDATE "RaceResults" SET "CourseId"=CASE "CourseId" """);
-                var p = new List<NpgsqlParameter>();
-                for (int i = 0; i < mappings.Count; i++)
-                {
-                    sb.Append($"WHEN @old{i} THEN @new{i} ");
-                    p.Add(new NpgsqlParameter($"old{i}", mappings[i].NewCourseId)); // match current (new) value
-                    p.Add(new NpgsqlParameter($"new{i}", mappings[i].OldCourseId)); // restore to old value
-                }
-                var inList = string.Join(",", Enumerable.Range(0, mappings.Count).Select(i => $"@old{i}"));
-                sb.Append($"""END WHERE "CourseId" IN ({inList}) AND "RaceTimestamp"<@cutoff""");
-                p.Add(new NpgsqlParameter("cutoff", NpgsqlDbType.TimestampTz) { Value = backup.UpdateCutoff });
-                await using var cmd = new NpgsqlCommand(sb.ToString(), conn, tx);
-                cmd.CommandTimeout = 0; // no timeout, same as the forward update
-                cmd.Parameters.AddRange(p.ToArray());
-                await cmd.ExecuteNonQueryAsync();
-            }
+        await using var tx = await conn.BeginTransactionAsync(); // disposing without a commit rolls back
 
-            // Step 2: Restore Tracks rows to backed-up state
-            foreach (var t in backup.Tracks)
-            {
-                await using var cmd = new NpgsqlCommand(
-                    """
-                    UPDATE "Tracks"
-                    SET "CourseId"=@courseId,"SortOrder"=@so,"IsHidden"=@hidden
-                    WHERE "Id"=@id
-                    """, conn, tx);
-                cmd.Parameters.AddWithValue("courseId", t.CourseId);
-                cmd.Parameters.AddWithValue("so", t.SortOrder);
-                cmd.Parameters.AddWithValue("hidden", t.IsHidden);
-                cmd.Parameters.AddWithValue("id", t.Id);
-                await cmd.ExecuteNonQueryAsync();
-            }
-
-            await tx.CommitAsync();
-        }
-        catch
+        // ReportId is unique and can move from one track to another, so free every value involved first.
+        // The second condition only matters for a restore: a track the sync added may hold one of them.
+        await using (var cmd = new NpgsqlCommand(
+            """UPDATE "Tracks" SET "ReportId"=NULL WHERE "Id"=ANY(@ids) OR "ReportId"=ANY(@reportIds)""", conn, tx))
         {
-            await tx.RollbackAsync();
-            throw;
+            cmd.Parameters.AddWithValue("ids", tracks.Select(t => t.Id).ToArray());
+            cmd.Parameters.AddWithValue("reportIds", tracks.Where(t => t.ReportId is not null).Select(t => t.ReportId!.Value).ToArray());
+            await cmd.ExecuteNonQueryAsync();
         }
+
+        foreach (var t in tracks)
+        {
+            await using var cmd = new NpgsqlCommand(
+                """
+                UPDATE "Tracks"
+                SET "Name"=@name,"CourseId"=@courseId,"ReportId"=@reportId,"Category"=@category,"SortOrder"=@so,"IsHidden"=@hidden
+                WHERE "Id"=@id
+                """, conn, tx);
+            cmd.Parameters.AddWithValue("id", t.Id);
+            cmd.Parameters.AddWithValue("name", t.Name);
+            cmd.Parameters.AddWithValue("courseId", t.CourseId);
+            cmd.Parameters.Add(new NpgsqlParameter("reportId", NpgsqlDbType.Bigint) { Value = (object?)t.ReportId ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("category", t.Category);
+            cmd.Parameters.AddWithValue("so", t.SortOrder);
+            cmd.Parameters.AddWithValue("hidden", t.IsHidden);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        foreach (var t in newTracks)
+        {
+            await using var cmd = new NpgsqlCommand(
+                """
+                INSERT INTO "Tracks"
+                    ("Name","CourseId","ReportId","Category","Laps","SupportsGlitch","IsHidden","SortOrder","CreatedAt")
+                VALUES
+                    (@name,@courseId,@reportId,@category,@laps,@sg,false,@so,@now)
+                """, conn, tx);
+            cmd.Parameters.AddWithValue("name", t.Track.Name);
+            cmd.Parameters.AddWithValue("courseId", t.CourseId);
+            cmd.Parameters.AddWithValue("reportId", t.Track.ReportId);
+            cmd.Parameters.AddWithValue("category", t.Track.Category);
+            cmd.Parameters.AddWithValue("laps", t.Laps);
+            cmd.Parameters.AddWithValue("sg", t.SupportsGlitch);
+            cmd.Parameters.AddWithValue("so", t.Track.SortOrder);
+            cmd.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = DateTime.UtcNow });
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await tx.CommitAsync();
     }
 }

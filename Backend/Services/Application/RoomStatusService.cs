@@ -31,8 +31,8 @@ public class RoomStatusService : IRoomStatusService
 
     // Track names come from a full read of the Tracks table. The poll was doing that every 10
     // seconds, roughly 8,600 reads a day of a table that changes only when TrackSync runs.
-    private Dictionary<short, string>? _trackNames;
-    private DateTime _trackNamesLoadedAt;
+    private Dictionary<long, (short CourseId, string Name)>? _tracks;
+    private DateTime _tracksLoadedAt;
 
     // Snapshot id bounds, reported by three endpoints on every request.
     private volatile int _cachedMinId;
@@ -276,10 +276,10 @@ public class RoomStatusService : IRoomStatusService
             var groups = await retroWFCApiClient.GetActiveGroupsAsync();
             var timestamp = DateTime.UtcNow;
 
-            var trackNames = await GetTrackNamesAsync(trackRepository, timestamp);
+            var tracks = await GetTracksAsync(trackRepository, timestamp);
 
             // Map to DTOs (track names resolved here)
-            var roomDtos = groups.Select(g => RoomMapper.ToDto(g, trackNames)).ToList();
+            var roomDtos = groups.Select(g => RoomMapper.ToDto(g, tracks)).ToList();
             var totalPlayers = roomDtos.Sum(r => r.Players.Count);
 
             // Reset daily peak on day rollover (under _refreshLock, so no contention with reads)
@@ -413,7 +413,7 @@ public class RoomStatusService : IRoomStatusService
     }
 
     /// <summary>
-    /// The track name lookup, rebuilt at most once every <see cref="TrackNameCacheMinutes"/>
+    /// The track lookup by reported course, rebuilt at most once every <see cref="TrackNameCacheMinutes"/>
     /// minutes. A track name only changes when TrackSync runs, so the cost of the cache is a name
     /// being briefly stale in the room browser, against a full table read every poll.
     /// </summary>
@@ -421,24 +421,33 @@ public class RoomStatusService : IRoomStatusService
     /// Only ever called from RefreshRoomDataAsync, which holds _refreshLock for its whole body, so
     /// the two fields need no synchronisation of their own.
     /// </remarks>
-    private async Task<Dictionary<short, string>> GetTrackNamesAsync(
+    private async Task<Dictionary<long, (short CourseId, string Name)>> GetTracksAsync(
         ITrackRepository trackRepository,
         DateTime now)
     {
-        if (_trackNames != null && now - _trackNamesLoadedAt < TimeSpan.FromMinutes(TrackNameCacheMinutes))
-            return _trackNames;
+        if (_tracks != null && now - _tracksLoadedAt < TimeSpan.FromMinutes(TrackNameCacheMinutes))
+            return _tracks;
 
         var allTracks = await trackRepository.GetAllTracksAsync();
 
         // Grouped because two tracks can share a CourseId; the room browser shows both names.
-        _trackNames = allTracks
+        var tracks = allTracks
             .GroupBy(t => t.CourseId)
             .ToDictionary(
-                g => g.Key,
-                g => string.Join(" / ", g.Select(t => t.Name))
+                g => (long)g.Key,
+                g => (g.Key, string.Join(" / ", g.Select(t => t.Name)))
             );
-        _trackNamesLoadedAt = now;
 
-        return _trackNames;
+        // A ReportId belongs to a single track, so the room shows only that name.
+        foreach (var track in allTracks)
+        {
+            if (track.ReportId is { } reportId)
+                tracks.TryAdd(reportId, (track.CourseId, track.Name));
+        }
+
+        _tracks = tracks;
+        _tracksLoadedAt = now;
+
+        return _tracks;
     }
 }

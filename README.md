@@ -42,7 +42,7 @@ The frontend and backend run as separate processes. In development the frontend 
 | `Backend/` | ASP.NET Core API. Contains both a `.sln` and a `.csproj`. |
 | `Backend.Tests/` | xUnit v3 tests, split into `Unit/` and `Integration/`. |
 | `Frontend/` | Solid.js single-page app. |
-| `Tools/TrackSync/` | CLI that syncs the track catalogue from a CSV into the database. See [Track Sync Tool](#track-sync-tool). |
+| `Tools/TrackSync/` | CLI that syncs the track catalogue from a Retro Rewind pack into the database. See [Track Sync Tool](#track-sync-tool). |
 | `Tools/TrackSync.Tests/` | Tests for the pure parts of TrackSync. |
 | `global.json` | Selects Microsoft.Testing.Platform as the `dotnet test` runner. Do not remove; see [Testing](#testing). |
 
@@ -380,22 +380,24 @@ The database check runs through the shared EF data source rather than opening it
 
 ## Track Sync Tool
 
-`Tools/TrackSync` syncs the track catalogue from a Pulsar CSV into the database. It writes a JSON backup before applying anything, and can restore from one.
+`Tools/TrackSync` updates the track catalogue in the database from a Retro Rewind pack. Run it once for every update that adds, removes, renames or reorders tracks, as soon as the update is live.
 
 ```bash
 # Preview and apply a sync. Prints a diff and asks for confirmation before writing.
-dotnet run --project Tools/TrackSync -- <csv-path> --update-time "YYYY-MM-DD HH:MM:SS" [--connection <conn-str>] [--allow-warnings]
+dotnet run --project Tools/TrackSync -- <pack-folder> [--connection <conn-str>]
 
 # Restore from a backup written by a previous run.
 dotnet run --project Tools/TrackSync -- --restore <backup-path> [--connection <conn-str>]
 ```
 
-`CONNECTION_STRING` is used when `--connection` is not given.
+`<pack-folder>` is the updated `RetroRewind6` folder. Track names, categories, filenames and the order come from its `Binaries/ConfigRT.pul` and `Binaries/ConfigCT.pul`. `CONNECTION_STRING` is used when `--connection` is not given. The database needs the `AddTrackReportId` migration, which the backend applies on startup.
 
-**`--allow-warnings` exists for one specific case.** If several tracks share an old `CourseId` but the CSV maps them to different new ones, the sync stops. Applying that would move race history onto the wrong track. Check each warning before overriding it.
+For each new track the tool asks for the lap count and whether it supports glitch runs. Tracks that are no longer in the pack are hidden, never deleted.
 
-Build the CSV from `ConfigRT.pul` and `ConfigCT.pul` only. `ConfigBT.pul` holds battle arenas, whose names clash with race tracks.
+**It asks when a file has a different track name than before.** Answer yes only if it is the same track with a new name, which keeps its races and ghosts. Answer no if a new track took over the file of a removed one, which is what happened every time from 6.10.0 to 6.14.0.
 
-Tracks missing from the CSV are hidden and moved, with their race history, to an unused `CourseId` from 9000 up. Pulsar gives their old id to another track, which would otherwise inherit those races.
+**It never touches `RaceResults`.** A track gets a `CourseId` once and keeps it, wherever it sits in the game. New tracks get an unused one from 9000 up. Variants that still share one from when the game reported slots are split on the next run: the first in the pack keeps it, along with all the races they had in common. Races are matched through `Tracks.ReportId`, the CRC32 of the filename that the game sends. Until the sync has run, races on new tracks are skipped, and races on a taken-over file count for the removed track.
 
-`--update-time` bounds which `RaceResults` rows get their `CourseId` remapped. If the tool reports that 0 rows would be updated, that is usually a sign the timestamp is wrong or in the future.
+Don't run it against production before the first game version that sends filename ids is live. Older versions report slots, so the split variants would show no races until then.
+
+A JSON backup of the changed tracks is written to the current folder before anything is applied. A restore leaves every `CourseId` as it is, because races saved since the sync depend on it. Backups from versions of this tool that still rewrote `RaceResults` can't be restored with this one.

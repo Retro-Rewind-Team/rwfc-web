@@ -16,6 +16,8 @@ public class Group
 public class Race
 {
     public int Num { get; set; }
-    public int Course { get; set; } // Course ID, same as RaceResultEntity.CourseId and TrackEntity.CourseId
+    // Older game versions send TrackEntity.CourseId, newer ones TrackEntity.ReportId (standard Wii tracks
+    // keep their small ID). Must be a long: one value that doesn't fit fails the whole room list.
+    public long Course { get; set; }
     public int Cc { get; set; } // Engine class, same as RaceResultEntity.EngineClassId
 }

@@ -11,6 +11,7 @@ public class TrackEntity
 
     public required string Name { get; set; }
     public short CourseId { get; set; }
+    public long? ReportId { get; set; } // CRC32 of the track's filename, sent by newer game versions. Null for removed tracks, whose filename can be reused
     public required string Category { get; set; } // "retro" or "custom" (lowercase, as stored and as filters compare it)
     public short Laps { get; set; }
     public bool SupportsGlitch { get; set; } = false; // Whether the track supports glitch runs, used for filtering
