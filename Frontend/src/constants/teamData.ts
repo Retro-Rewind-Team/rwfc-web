@@ -427,6 +427,12 @@ const team = {
         image: "/profiles/luigitime202.png",
         fc: "4810-3637-9371",
     }),
+    Mayro: new TeamMember({
+        name: "Mayro",
+        discord: "mayrosmm",
+        image: "/profiles/mayro.png",
+        fc: "0607-2981-6655",
+    }),
 };
 
 export const teamData: Record<string, TeamMember[]> = {
@@ -522,6 +528,7 @@ export const teamData: Record<string, TeamMember[]> = {
         team.Konekurosawa.withRole("Server Help"),
         team.Vabold.withRole("Gecko Codes"),
         team.Nameless.withRole("Gecko Codes"),
+        team.Mayro.withRole("Music Contributor"),
     ],
     Translators: [
         team.Eppe.withRole("Translation Leader & French Translator"),
