@@ -430,16 +430,15 @@ const team = {
 };
 
 export const teamData: Record<string, TeamMember[]> = {
-    "Project Leader": [
-        team.ZPL.withRole("Creator & Project Leader"),
-    ],
+    "Project Leader": [team.ZPL.withRole("Creator & Project Leader")],
     "Team Retro WFC": [
-        team.Ppeb.withRole("Retro WFC & Bot Developer, Server Administrator")
-            .withForge("https://github.com/ppebb"),
-        team.Jacher.withRole("Server Administrator & Host, Channel Developer")
-            .withForge("https://github.com/Jacherr"),
-        team.Renverse.withRole("Server Co-Host")
-            .withForge("https://github.com/Renverse420"),
+        team.Ppeb.withRole("Retro WFC & Bot Developer, Server Administrator").withForge(
+            "https://github.com/ppebb",
+        ),
+        team.Jacher.withRole("Server Administrator & Host, Channel Developer").withForge(
+            "https://github.com/Jacherr",
+        ),
+        team.Renverse.withRole("Server Co-Host").withForge("https://github.com/Renverse420"),
         team.Gab.withRole("Lead Retro WFC and Discord Administrator").withForge(
             "https://github.com/GABRlEL",
         ),
@@ -505,9 +504,7 @@ export const teamData: Record<string, TeamMember[]> = {
         team.Rambo.withRole("Extended Teams & Other Features").withForge(
             "https://github.com/EpicUsername12",
         ),
-        team.Lami
-            .withRole("Retro WFC & Bot Developer")
-            .withForge("https://github.com/LamiLemmy"),
+        team.Lami.withRole("Retro WFC & Bot Developer").withForge("https://github.com/LamiLemmy"),
         team.Bodacious.withRole("Nunchuck Viewer"),
         team.Zeroara.withRole("Retro Rewind Contributor").withForge("https://github.com/ImZeraora"),
         team.Eppe.withRole("Language System Improvements"),
