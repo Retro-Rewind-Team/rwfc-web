@@ -73,17 +73,26 @@ export default function TeamPage() {
                                 </For>
                             </div>
 
-                            {/* Team Retro Rewind WFC Button */}
+                            {/* Team Retro Rewind WFC Support Buttons */}
                             {section === "Team Retro WFC" && (
                                 <div class="flex justify-center mt-4">
                                     <a
                                         href="https://www.patreon.com/cw/RetroRewindMKW"
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        class="bg-purple-600 hover:bg-purple-700 text-white font-semibold py-3 px-8 rounded-lg transition-colors inline-flex items-center gap-2"
+                                        class="bg-gray-950 hover:bg-black m-2 text-white font-semibold py-3 px-8 rounded-lg transition-colors inline-flex items-center gap-2"
                                     >
-                                        <Heart size={18} />
-                                        Support Team Retro WFC
+                                        <img src="patreon_symbol.svg" alt="patreon symbol" width="18" height="18" />
+                                        Support Us On Patreon
+                                    </a>
+                                    <a
+                                        href="https://ko-fi.com/RetroRewindMKW"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        class="bg-[#FF6433] hover:bg-orange-600 m-2 text-white font-semibold py-3 px-8 rounded-lg transition-colors inline-flex items-center gap-2"
+                                    >
+                                        <img src="kofi_symbol.svg" alt="kofi symbol" width="24" height="24" />
+                                        Support Us On Ko-Fi
                                     </a>
                                 </div>
                             )}
